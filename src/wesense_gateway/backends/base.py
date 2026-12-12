@@ -32,3 +32,8 @@ class StorageBackend(ABC):
     ) -> set[str]:
         """Get ISO date strings for already-archived days under country/subdivision."""
         ...
+
+    @abstractmethod
+    async def get_all_archived_dates(self) -> dict[str, set[str]]:
+        """Archived ISO dates for every region at once, keyed "country/subdivision"."""
+        ...

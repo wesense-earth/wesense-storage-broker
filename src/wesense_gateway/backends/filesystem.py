@@ -71,3 +71,19 @@ class FilesystemBackend(StorageBackend):
                     )
 
         return archived
+
+    async def get_all_archived_dates(self) -> dict[str, set[str]]:
+        """Archived dates for every {country}/{subdivision} directory."""
+        regions: dict[str, set[str]] = {}
+        if not self._base.is_dir():
+            return regions
+        for country_dir in sorted(self._base.iterdir()):
+            if not country_dir.is_dir():
+                continue
+            for subdiv_dir in sorted(country_dir.iterdir()):
+                if not subdiv_dir.is_dir():
+                    continue
+                dates = await self.get_archived_dates(country_dir.name, subdiv_dir.name)
+                if dates:
+                    regions[f"{country_dir.name}/{subdiv_dir.name}"] = dates
+        return regions

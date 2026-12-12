@@ -143,3 +143,21 @@ async def test_close(backend):
     await backend.close()
 
     backend._client.aclose.assert_called_once()
+
+
+async def test_get_all_archived_dates(backend):
+    """get_all_archived_dates() should fetch every region's dates in one request."""
+    mock_response = httpx.Response(
+        200,
+        json={"nz/wgn": ["2026-03-01", "2026-03-02"], "au/nsw": ["2026-03-01"]},
+        request=httpx.Request("GET", "http://localhost:4002/archived-dates"),
+    )
+
+    backend._client = AsyncMock(spec=httpx.AsyncClient)
+    backend._client.get = AsyncMock(return_value=mock_response)
+
+    result = await backend.get_all_archived_dates()
+
+    assert result == {"nz/wgn": {"2026-03-01", "2026-03-02"}, "au/nsw": {"2026-03-01"}}
+    backend._client.get.assert_called_once_with("/archived-dates")
+

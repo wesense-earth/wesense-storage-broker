@@ -20,6 +20,9 @@ _COVERAGE_CACHE_TTL = 60.0  # seconds
 # Expected readings per 24h for "full coverage" — 48 30-min buckets
 COVERAGE_BUCKETS_24H = 48
 
+# Gap timestamps returned per region (the rest are counted in gap_count)
+GAP_SAMPLE_SIZE = 5
+
 
 @router.get("/archive/stats")
 async def archive_stats(request: Request):
@@ -45,41 +48,27 @@ async def archive_stats(request: Request):
     # Also returns the full list of expected buckets, used as default for regions with zero recent readings.
     coverage, all_buckets = await _get_24h_coverage(scheduler)
 
-    # Get all regions from the backend's directory listing
+    # All regions and their archived dates in one backend call (it used to be one call per region).
     regions = []
     try:
-        top_level = await backend.list_dir("")
-        for country in sorted(top_level):
-            country = country.strip("/")
-            if not country or len(country) > 3:
-                continue
-            subdivisions = await backend.list_dir(country)
-            for subdiv in sorted(subdivisions):
-                subdiv = subdiv.strip("/")
-                if not subdiv:
-                    continue
-                try:
-                    dates = await backend.get_archived_dates(country, subdiv)
-                    if not dates:
-                        continue
-                    sorted_dates = sorted(dates)
-                    earliest = sorted_dates[0]
-                    latest = sorted_dates[-1]
+        for region, dates in sorted((await backend.get_all_archived_dates()).items()):
+            country, subdiv = region.split("/", 1)
+            sorted_dates = sorted(dates)
 
-                    # 24h coverage gaps — 30-min buckets missing in last 24h.
-                    # Default (no recent readings at all) is ALL 48 buckets missing.
-                    gaps = coverage.get((country, subdiv), all_buckets)
+            # 24h coverage gaps — 30-min buckets missing in last 24h.
+            # Default (no recent readings at all) is ALL 48 buckets missing.
+            gaps = coverage.get((country, subdiv), all_buckets)
 
-                    regions.append({
-                        "country": country,
-                        "subdivision": subdiv,
-                        "day_count": len(dates),
-                        "earliest": earliest,
-                        "latest": latest,
-                        "gaps": gaps,
-                    })
-                except Exception as e:
-                    logger.warning("Failed to get dates for %s/%s: %s", country, subdiv, e)
+            regions.append({
+                "country": country,
+                "subdivision": subdiv,
+                "day_count": len(sorted_dates),
+                "earliest": sorted_dates[0],
+                "latest": sorted_dates[-1],
+                # The full list made this response 1.3 MB; callers show the count and a sample.
+                "gap_count": len(gaps),
+                "gaps": gaps[:GAP_SAMPLE_SIZE],
+            })
     except Exception as e:
         logger.warning("Failed to list archive regions: %s", e)
 
