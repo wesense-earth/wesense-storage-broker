@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import clickhouse_connect
 
@@ -10,7 +11,12 @@ from wesense_ingester.signing.keys import IngesterKeyManager, KeyConfig
 from wesense_ingester.signing.trust import TrustStore
 
 from wesense_gateway.archive import BACKGROUND_QUERY_SETTINGS
-from wesense_gateway.archive.builder import ArchiveVerificationError, ParquetArchiveBuilder
+from wesense_gateway.archive.builder import (
+    SIGNED_COLUMNS,
+    ArchiveVerificationError,
+    ParquetArchiveBuilder,
+)
+from wesense_gateway.archive.unverifiable import UnverifiableDays
 from wesense_gateway.backends.base import StorageBackend
 from wesense_gateway.config import GatewayConfig
 
@@ -22,9 +28,10 @@ class ArchiveScheduler:
     Background asyncio task that runs archive cycles.
 
     Each cycle:
-    1. Query ClickHouse for distinct (country, subdivision) pairs with signed readings
+    1. Query ClickHouse once for every region-day with signed readings, with a fingerprint
     2. Subtract already-archived dates via backend
-    3. For each gap: build and store Parquet archive
+    3. For each gap: build and store Parquet archive, unless it failed verification
+       before and its rows have not changed since
     """
 
     def __init__(self, config: GatewayConfig, backend: StorageBackend):
@@ -36,8 +43,10 @@ class ArchiveScheduler:
         self._key_manager: IngesterKeyManager | None = None
         self._last_cycle: str = ""
         self._total_archived: int = 0
-        # Region-days with signed readings of which none verify (last cycle)
-        self._unverifiable: list[str] = []
+        # Region-days with signed readings of which none verify, kept on disk
+        self._unverifiable = UnverifiableDays(
+            Path(config.archive_data_dir) / "unverifiable.json"
+        )
 
     async def start(self) -> None:
         """Initialize resources and start the background loop."""
@@ -91,17 +100,17 @@ class ArchiveScheduler:
         if self._config.archive_start_date:
             start_date = date.fromisoformat(self._config.archive_start_date)
 
-        # Get all (country, subdivision) pairs with signed data
         loop = asyncio.get_event_loop()
         regions = await loop.run_in_executor(
-            None, self._get_regions_with_data, start_date, yesterday
+            None, self._get_signed_days, start_date, yesterday
         )
         if not regions:
             logger.info("No regions with signed readings to archive")
             return
 
         logger.info("Regions with signed data: %d", len(regions))
-        unverifiable: list[str] = []
+        archived_by_region = await self._backend.get_all_archived_dates()
+        failed = skipped = 0
 
         builder = ParquetArchiveBuilder(
             ch_client=self._ch_client,
@@ -110,28 +119,28 @@ class ArchiveScheduler:
             backend=self._backend,
         )
 
-        for country, subdivision in regions:
-            data_dates = await loop.run_in_executor(
-                None, self._get_dates_with_data, country, subdivision, start_date, yesterday
-            )
-            if not data_dates:
-                continue
-
-            archived = await self._backend.get_archived_dates(country, subdivision)
-            missing = sorted(data_dates - archived)
+        for (country, subdivision), days in regions.items():
+            archived = archived_by_region.get(f"{country}/{subdivision}", set())
+            missing = []
+            for period in sorted(set(days) - archived):
+                if self._unverifiable.unchanged(f"{country}/{subdivision}/{period}", days[period]):
+                    skipped += 1
+                else:
+                    missing.append(period)
 
             if not missing:
-                logger.info("%s/%s: fully archived (%d days)", country, subdivision, len(data_dates))
                 continue
 
             logger.info(
                 "%s/%s: %d to archive of %d total days",
-                country, subdivision, len(missing), len(data_dates),
+                country, subdivision, len(missing), len(days),
             )
 
             for i, period in enumerate(missing, 1):
+                key = f"{country}/{subdivision}/{period}"
                 try:
                     manifest = await builder.archive_period(period, country, subdivision)
+                    self._unverifiable.discard(key)
                     if manifest:
                         self._total_archived += 1
                     logger.info(
@@ -139,7 +148,8 @@ class ArchiveScheduler:
                         country, subdivision, i, len(missing), period,
                     )
                 except ArchiveVerificationError as e:
-                    unverifiable.append(f"{country}/{subdivision}/{period}")
+                    self._unverifiable.add(key, days[period])
+                    failed += 1
                     logger.error("Not archived: %s", e)
                 except Exception as e:
                     logger.error(
@@ -147,30 +157,32 @@ class ArchiveScheduler:
                         country, subdivision, period, e, exc_info=True,
                     )
 
-        self._unverifiable = unverifiable
-        if unverifiable:
+            self._unverifiable.save()
+
+        if failed or skipped:
             logger.error(
-                "Archive cycle complete, but %d region-days could not be archived because "
-                "none of their readings verify (first: %s). They are retried every cycle.",
-                len(unverifiable), ", ".join(unverifiable[:5]),
+                "Archive cycle complete. %d region-days could not be archived because none "
+                "of their readings verify; %d more that failed before and are unchanged "
+                "were not retried.",
+                failed, skipped,
             )
         else:
             logger.info("Archive cycle complete")
 
-    def _get_regions_with_data(
+    def _get_signed_days(
         self, start: date | None, end: date
-    ) -> list[tuple[str, str]]:
-        """Get distinct (country, subdivision) pairs with signed readings.
+    ) -> dict[tuple[str, str], dict[str, int]]:
+        """
+        Every region-day with signed readings: (country, subdivision) → date → fingerprint.
 
-        All stations archive every reading they accepted (both locally
-        ingested and P2P-received). Stations running the same canonical
-        version produce byte-identical archives, so iroh gossip deduplicates
-        automatically. Stations running older versions cleanly REJECT newer
-        readings at ingestion (forward rejection) rather than producing
-        divergent archives. See Node Version Compatibility in data-integrity.md.
+        The fingerprint covers every signed column, so it changes when a day's rows are
+        repaired or new ones arrive. All stations archive every reading they accepted
+        (local and P2P), see Node Version Compatibility in data-integrity.md.
         """
         conditions = [
             "signature != ''",
+            "geo_country != ''",
+            "geo_subdivision != ''",
             "toDate(timestamp) <= {end:String}",
         ]
         params = {"end": end.isoformat()}
@@ -179,46 +191,18 @@ class ArchiveScheduler:
             params["start"] = start.isoformat()
 
         query = f"""
-            SELECT DISTINCT geo_country, geo_subdivision
-            FROM sensor_readings
+            SELECT geo_country, geo_subdivision, toString(toDate(timestamp)) AS d,
+                   groupBitXor(cityHash64(toString(tuple({", ".join(SIGNED_COLUMNS)})))) AS fingerprint
+            FROM sensor_readings FINAL
             WHERE {' AND '.join(conditions)}
-              AND geo_country != ''
-              AND geo_subdivision != ''
-            ORDER BY geo_country, geo_subdivision
+            GROUP BY geo_country, geo_subdivision, d
+            ORDER BY geo_country, geo_subdivision, d
         """
         result = self._ch_client.query(query, parameters=params, settings=BACKGROUND_QUERY_SETTINGS)
-        return [(row[0], row[1]) for row in result.result_rows if row[0] and row[1]]
-
-    def _get_dates_with_data(
-        self, country: str, subdivision: str, start: date | None, end: date
-    ) -> set[str]:
-        """Get dates with signed readings for a country/subdivision."""
-        conditions = [
-            "signature != ''",
-            "geo_country = {country:String}",
-            "geo_subdivision = {subdivision:String}",
-            "toDate(timestamp) <= {end:String}",
-        ]
-        params = {"country": country, "subdivision": subdivision, "end": end.isoformat()}
-        if start:
-            conditions.append("toDate(timestamp) >= {start:String}")
-            params["start"] = start.isoformat()
-
-        query = f"""
-            SELECT DISTINCT toDate(timestamp) as d
-            FROM sensor_readings
-            WHERE {' AND '.join(conditions)}
-            ORDER BY d
-        """
-        result = self._ch_client.query(query, parameters=params, settings=BACKGROUND_QUERY_SETTINGS)
-        dates = set()
-        for row in result.result_rows:
-            d = row[0]
-            if isinstance(d, date):
-                dates.add(d.isoformat())
-            else:
-                dates.add(str(d))
-        return dates
+        regions: dict[tuple[str, str], dict[str, int]] = {}
+        for country, subdivision, day, fingerprint in result.result_rows:
+            regions.setdefault((country, subdivision), {})[day] = fingerprint
+        return regions
 
     def get_stats(self) -> dict:
         """Return scheduler statistics."""
