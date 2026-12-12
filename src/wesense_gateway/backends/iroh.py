@@ -91,6 +91,12 @@ class IrohBackend(StorageBackend):
         response.raise_for_status()
         return set(response.json())
 
+    async def get_all_archived_dates(self) -> dict[str, set[str]]:
+        """Archived dates for every region in one call via GET /archived-dates."""
+        response = await self._client.get("/archived-dates")
+        response.raise_for_status()
+        return {region: set(dates) for region, dates in response.json().items()}
+
     async def close(self) -> None:
         """Close the HTTP client."""
         await self._client.aclose()

@@ -74,3 +74,16 @@ async def test_store_creates_parents(backend):
     await backend.store("a/b/c/d/file.txt", b"deep")
     result = await backend.retrieve("a/b/c/d/file.txt")
     assert result == b"deep"
+
+
+async def test_get_all_archived_dates(backend):
+    """get_all_archived_dates returns every region's dates keyed country/subdivision."""
+    await backend.store("nz/wgn/2026/03/01/readings.parquet", b"a")
+    await backend.store("nz/wgn/2026/03/02/readings.parquet", b"b")
+    await backend.store("au/nsw/2026/03/01/readings.parquet", b"c")
+
+    assert await backend.get_all_archived_dates() == {
+        "nz/wgn": {"2026-03-01", "2026-03-02"},
+        "au/nsw": {"2026-03-01"},
+    }
+
