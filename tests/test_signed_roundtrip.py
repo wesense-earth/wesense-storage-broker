@@ -8,7 +8,10 @@ v1 canonical freeze (2026-04-14) verified and no archives were written.
 """
 
 import base64
+import importlib.util
 import io
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow.parquet as pq
@@ -148,3 +151,20 @@ async def test_archive_period_raises_when_nothing_verifies():
     builder._query_readings = MagicMock(return_value=readings)
     with pytest.raises(ArchiveVerificationError, match="none of 1 signed readings verify"):
         await builder.archive_period("2025-11-28", "nz", "can")
+
+
+def test_repair_restores_a_deployment_type_the_classifier_rewrote():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "repair_signed_fields.py"
+    spec = importlib.util.spec_from_file_location("repair_signed_fields", path)
+    repair = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(repair)
+
+    row = _signed_gateway_dict(data_source="meshtastic", deployment_type="", deployment_type_source="")
+    row["timestamp"] = datetime.fromtimestamp(row["timestamp"], tz=timezone.utc)
+    assert repair.verifies(row)
+    row["deployment_type"] = "OUTDOOR"  # what the old classifier did
+    assert not repair.verifies(row)
+
+    symptom, candidates = repair.repair_plan("meshtastic")
+    assert symptom == "deployment_type != ''"
+    assert any(repair.verifies(row, c) for c in candidates)
