@@ -261,6 +261,9 @@ def sign_batch(client, key_dir):
             signed_rows = []
             for row in rows:
                 row = list(row)
+                # Unmarked values would be written back as local time, moving the row
+                if row[idx["timestamp"]].tzinfo is None:
+                    row[idx["timestamp"]] = row[idx["timestamp"]].replace(tzinfo=timezone.utc)
 
                 # Build signing payload
                 ts = row[idx["timestamp"]]

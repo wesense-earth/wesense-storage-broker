@@ -108,6 +108,17 @@ def connect(config: GatewayConfig):
     return clickhouse_connect.get_client(**kwargs)
 
 
+def as_utc(ts):
+    """
+    Mark a timestamp read from ClickHouse as UTC.
+
+    The client returns UTC values without a time zone and, on insert, reads such
+    values as local time. Writing one back unmarked moves the row by the
+    container's UTC offset (12 or 13 hours in New Zealand).
+    """
+    return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+
+
 def verifies(row: dict, overrides: dict | None = None) -> bool:
     src = dict(row)
     if overrides:
@@ -154,6 +165,7 @@ def repair_source(client, writer, table: str, data_source: str, apply: bool) -> 
             for block in stream:
                 for values in block:
                     row = dict(zip(columns, values))
+                    row["timestamp"] = as_utc(row["timestamp"])
                     if verifies(row):
                         counts["already_verify"] += 1
                         continue

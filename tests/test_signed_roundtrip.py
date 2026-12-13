@@ -168,3 +168,31 @@ def test_repair_restores_a_deployment_type_the_classifier_rewrote():
     symptom, candidates = repair.repair_plan("meshtastic")
     assert symptom == "deployment_type != ''"
     assert any(repair.verifies(row, c) for c in candidates)
+
+
+def test_repair_writes_rows_back_at_the_time_they_were_read():
+    """ClickHouse returns unmarked UTC; inserting that as is would move the row by the local offset."""
+    path = Path(__file__).resolve().parents[1] / "scripts" / "repair_signed_fields.py"
+    spec = importlib.util.spec_from_file_location("repair_signed_fields", path)
+    repair = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(repair)
+
+    row = _signed_gateway_dict(data_source="meshtastic", deployment_type="", deployment_type_source="")
+    stored = datetime.fromtimestamp(row["timestamp"], tz=timezone.utc)
+    row["timestamp"] = stored.replace(tzinfo=None)  # as the client returns it
+    row["deployment_type"] = "OUTDOOR"
+
+    stream = MagicMock()
+    stream.__enter__.return_value = stream
+    stream.source.column_names = list(row)
+    stream.__iter__.return_value = iter([[list(row.values())]])
+    client, writer = MagicMock(), MagicMock()
+    client.query.return_value.result_rows = [[202611]]
+    client.query_row_block_stream.return_value = stream
+
+    repair.repair_source(client, writer, "sensor_readings", "meshtastic", apply=True)
+
+    (_, rows), kwargs = writer.insert.call_args
+    written = dict(zip(kwargs["column_names"], rows[0]))
+    assert written["timestamp"] == stored and written["timestamp"].tzinfo is not None
+    assert written["deployment_type"] == ""
