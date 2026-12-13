@@ -1,5 +1,5 @@
 """
-Restore signed fields the storage broker dropped, so stored readings verify again.
+Restore signed fields that were lost or rewritten, so stored readings verify again.
 
 Until the fix that added them to ReadingIn, the broker silently dropped two
 canonical (signed) fields from every reading it stored: location_source and
@@ -7,14 +7,23 @@ calibration_status. Ingesters using ReadingPipeline (from 2026-04-13) sign
 both, so those stored rows can never verify and the archive builder could not
 archive them.
 
-This script finds signed rows whose location_source is empty and that do not
-verify, tries the values the ingesters sign, and re-inserts a row only when
-its signature then verifies. Nothing is changed for a row that already
+Separately, the old deployment classifier (before migration 010) rewrote
+deployment_type in place on stored Meshtastic rows, which the ingester had
+signed blank. The classifications themselves live in their own tables now, so
+restoring the signed value loses nothing.
+
+This script finds signed rows with either symptom that do not verify, tries the
+values the ingesters sign, and re-inserts a row only when its signature then
+verifies. Nothing is changed for a row that already
 verifies or that cannot be made to verify. Re-inserted rows have the same
 sorting key and version, so ReplacingMergeTree collapses each onto the
 original (FINAL reads see the repaired row straight away).
 
 Dry run by default; --apply writes.
+
+Every re-inserted row is also counted again by the materialised views
+(sensor_latest, stats_daily), so rebuild those two tables afterwards from the
+backfill section of migrations 011 and 012.
 
 Usage, from inside the storage-broker container (uses its CLICKHOUSE_* env):
     python scripts/repair_signed_fields.py                  # report only
@@ -61,7 +70,21 @@ CANDIDATES = [
     for cs in ("", "calibrated")
 ]
 
+# Sources whose deployment_type the old classifier rewrote (signed blank by the ingester)
+CLASSIFIER_REWRITTEN_SOURCES = ["meshtastic", "MESHTASTIC_DOWNLINK"]
+CLASSIFIER_CANDIDATES = [
+    {"deployment_type": ""},
+    {"deployment_type": "", "deployment_type_source": ""},
+]
+
 INSERT_BATCH = 50_000
+
+
+def repair_plan(data_source: str) -> tuple[str, list[dict]]:
+    """The rows worth checking for this source, and the values to try on them."""
+    if data_source in CLASSIFIER_REWRITTEN_SOURCES:
+        return "deployment_type != ''", CLASSIFIER_CANDIDATES
+    return "location_source = ''", CANDIDATES
 
 
 def connect(config: GatewayConfig):
@@ -107,11 +130,12 @@ def verifies(row: dict, overrides: dict | None = None) -> bool:
 
 def repair_source(client, writer, table: str, data_source: str, apply: bool) -> Counter:
     counts = Counter()
+    symptom, candidates = repair_plan(data_source)
     months = [
         r[0] for r in client.query(
             f"SELECT DISTINCT toYYYYMM(timestamp) m FROM {table} "
             "WHERE data_source = {ds:String} AND signature != '' AND public_key != '' "
-            "AND location_source = '' ORDER BY m",
+            f"AND {symptom} ORDER BY m",
             parameters={"ds": data_source},
             settings=BACKGROUND_QUERY_SETTINGS,
         ).result_rows
@@ -122,7 +146,7 @@ def repair_source(client, writer, table: str, data_source: str, apply: bool) -> 
         with client.query_row_block_stream(
             f"SELECT * FROM {table} FINAL "
             "WHERE data_source = {ds:String} AND toYYYYMM(timestamp) = {m:UInt32} "
-            "AND signature != '' AND public_key != '' AND location_source = ''",
+            f"AND signature != '' AND public_key != '' AND {symptom}",
             parameters={"ds": data_source, "m": month},
             settings=BACKGROUND_QUERY_SETTINGS,
         ) as stream:
@@ -133,7 +157,7 @@ def repair_source(client, writer, table: str, data_source: str, apply: bool) -> 
                     if verifies(row):
                         counts["already_verify"] += 1
                         continue
-                    fix = next((c for c in CANDIDATES if verifies(row, c)), None)
+                    fix = next((c for c in candidates if verifies(row, c)), None)
                     if fix is None:
                         counts["still_fail"] += 1
                         continue
@@ -159,7 +183,7 @@ def main() -> int:
     client = connect(config)   # reads (streams)
     writer = connect(config)   # inserts, on its own connection
     table = config.clickhouse_table
-    sources = args.data_source or DEFAULT_DATA_SOURCES
+    sources = args.data_source or DEFAULT_DATA_SOURCES + CLASSIFIER_REWRITTEN_SOURCES
 
     logger.info("%s on %s (%s)", "Repairing" if args.apply else "Dry run", table, ", ".join(sources))
     total = Counter()
