@@ -115,6 +115,7 @@ class ReadingProcessor:
             reading.public_key,
             reading.calibration_status,
             reading.location_source,
+            reading.firmware_version,
         )
 
     def get_stats(self) -> dict:

@@ -196,3 +196,12 @@ def test_repair_writes_rows_back_at_the_time_they_were_read():
     written = dict(zip(kwargs["column_names"], rows[0]))
     assert written["timestamp"] == stored and written["timestamp"].tzinfo is not None
     assert written["deployment_type"] == ""
+
+
+def test_firmware_version_is_stored_and_not_signed():
+    """The version travels beside the signed reading, so old signatures stay valid."""
+    gateway = _signed_gateway_dict()
+    gateway["firmware_version"] = "v1.0.0-alpha.7"
+    row = ReadingProcessor(ch_writer=MagicMock(), dedup_cache=MagicMock())._build_row(ReadingIn(**gateway))
+    assert dict(zip(CLICKHOUSE_COLUMNS, row))["firmware_version"] == "v1.0.0-alpha.7"
+    assert "firmware_version" not in CANONICAL_FIELDS
