@@ -40,6 +40,7 @@ class ReadingIn(BaseModel):
     # row unverifiable, so the broker must store every canonical field.
     calibration_status: str = ""
     location_source: str = ""
+    firmware_version: str = ""   # not signed
 
     @field_validator(
         "data_source_name", "network_source", "ingestion_node_id", "unit", "geo_country",
@@ -47,6 +48,7 @@ class ReadingIn(BaseModel):
         "deployment_type_source", "transport_type", "deployment_location",
         "node_name", "node_info", "node_info_url", "signature", "ingester_id", "data_license",
         "reading_type_name", "public_key", "calibration_status", "location_source",
+        "firmware_version",
         mode="before",
     )
     @classmethod

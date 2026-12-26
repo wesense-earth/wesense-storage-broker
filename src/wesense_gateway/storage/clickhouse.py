@@ -21,7 +21,7 @@ CLICKHOUSE_COLUMNS = [
     "transport_type", "deployment_location", "node_name", "node_info", "node_info_url",
     "signature", "ingester_id", "key_version", "data_license",
     "signing_payload_version", "public_key",
-    "calibration_status", "location_source",
+    "calibration_status", "location_source", "firmware_version",
 ]
 
 
