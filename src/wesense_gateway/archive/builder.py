@@ -246,6 +246,14 @@ class ParquetArchiveBuilder:
         newest = max((int(r.get("signing_payload_version") or 1) for r in readings_sorted), default=1)
         schema = PARQUET_SCHEMA if newest > 1 else PARQUET_SCHEMA_V1
 
+        if newest > 1:
+            # A v1 signature does not cover the later fields, and stations differ in what they
+            # hold for them: leave them empty, so nothing unsigned passes for signed
+            readings_sorted = [
+                r if int(r.get("signing_payload_version") or 1) > 1 else {**r, **dict.fromkeys(_AFTER_V1, "")}
+                for r in readings_sorted
+            ]
+
         columns = {}
         for field in schema:
             col_name = field.name

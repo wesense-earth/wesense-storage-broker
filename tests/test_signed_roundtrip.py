@@ -241,3 +241,11 @@ def test_radio_figure_the_database_cannot_hold_is_dropped_not_refused(bad):
                            "lora_rssi": bad, "lora_snr": bad})
     assert reading.lora_spreading_factor is None and reading.lora_rssi is None
     assert reading.lora_snr == (9.5 if bad == 9.5 else None)
+
+
+async def test_a_version_1_row_in_a_mixed_day_exports_no_unsigned_firmware_version():
+    v1 = await _store_and_read_back(_signed_gateway_dict(version=1, firmware_version="unsigned"))
+    v2 = await _store_and_read_back(_signed_gateway_dict(version=2, firmware_version="v1.2", value=13.0))
+    builder = ParquetArchiveBuilder.__new__(ParquetArchiveBuilder)
+    table = pq.read_table(io.BytesIO(builder._export_parquet(v1 + v2)))
+    assert sorted(table.column("firmware_version").to_pylist()) == ["", "v1.2"]
