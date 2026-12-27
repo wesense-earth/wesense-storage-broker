@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 from wesense_ingester.cache.dedup import DeduplicationCache
 from wesense_ingester.ids.reading_id import generate_reading_id
-from wesense_ingester.pipeline import CURRENT_CANONICAL_VERSION
+from wesense_ingester.pipeline import NEWEST_CANONICAL_VERSION
 
 from wesense_gateway.models.reading import ProcessResult, ReadingBatch, ReadingIn
 from wesense_gateway.storage.clickhouse import AsyncClickHouseWriter
@@ -39,7 +39,7 @@ class ReadingProcessor:
                 # what guarantees byte-identical archives across stations that
                 # accept the reading. See data-integrity.md §"How Version Skew
                 # Is Handled: Forward Rejection".
-                if reading.signing_payload_version > CURRENT_CANONICAL_VERSION:
+                if reading.signing_payload_version > NEWEST_CANONICAL_VERSION:
                     result.rejected += 1
                     if reading.signing_payload_version not in _seen_newer_versions:
                         _seen_newer_versions.add(reading.signing_payload_version)
@@ -49,7 +49,7 @@ class ReadingProcessor:
                             "Upgrade the storage broker to accept and archive newer data.",
                             reading.signing_payload_version,
                             reading.ingester_id or "?",
-                            CURRENT_CANONICAL_VERSION,
+                            NEWEST_CANONICAL_VERSION,
                         )
                     continue
 

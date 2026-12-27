@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from wesense_ingester.pipeline import (
     CANONICAL_FIELDS,
+    CANONICAL_FIELDS_V1,
     CURRENT_CANONICAL_VERSION,
     build_canonical,
     canonical_to_json,
@@ -40,7 +41,7 @@ from wesense_gateway.storage.clickhouse import CLICKHOUSE_COLUMNS
 STORAGE_NAME = {"sensor_transport": "transport_type"}
 
 
-def _signed_gateway_dict(**overrides):
+def _signed_gateway_dict(version=CURRENT_CANONICAL_VERSION, **overrides):
     """Build, sign and shape a reading exactly as ReadingPipeline sends it to the broker."""
     reading = {
         "device_id": "govaq_ecan_1",
@@ -70,7 +71,7 @@ def _signed_gateway_dict(**overrides):
     }
     reading.update(overrides)
     key = Ed25519PrivateKey.generate()
-    canonical = build_canonical(reading)
+    canonical = build_canonical(reading, version=version)
     signature = key.sign(canonical_to_json(canonical)).hex()
     public_key = base64.b64encode(
         key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
@@ -82,7 +83,7 @@ def _signed_gateway_dict(**overrides):
         signature=signature,
         ingester_id="wsi_test0001",
         key_version=1,
-        signing_payload_version=CURRENT_CANONICAL_VERSION,
+        signing_payload_version=version,
         public_key=public_key,
     )
     return gateway
@@ -130,7 +131,7 @@ async def test_signed_reading_verifies_after_storage(overrides):
 
 
 async def test_parquet_archive_carries_every_signed_field_and_keeps_null_altitude():
-    readings = await _store_and_read_back(_signed_gateway_dict())
+    readings = await _store_and_read_back(_signed_gateway_dict(version=2, firmware_version="v1.2"))
     builder = ParquetArchiveBuilder.__new__(ParquetArchiveBuilder)
     table = pq.read_table(io.BytesIO(builder._export_parquet(readings)))
 
@@ -139,6 +140,21 @@ async def test_parquet_archive_carries_every_signed_field_and_keeps_null_altitud
     assert table.column("altitude")[0].as_py() is None
     assert table.column("location_source")[0].as_py() == "manual"
     assert table.column("calibration_status")[0].as_py() == "calibrated"
+    assert table.column("firmware_version")[0].as_py() == "v1.2"
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_every_version_verifies_after_storage(version):
+    readings = await _store_and_read_back(_signed_gateway_dict(version=version, firmware_version="v1.2"))
+    assert verify_signatures(readings, trust_store=MagicMock())[1] == 0
+
+
+async def test_a_day_of_version_1_readings_is_archived_with_the_version_1_columns():
+    readings = await _store_and_read_back(_signed_gateway_dict(version=1, firmware_version="v1.2"))
+    builder = ParquetArchiveBuilder.__new__(ParquetArchiveBuilder)
+    table = pq.read_table(io.BytesIO(builder._export_parquet(readings)))
+    assert "firmware_version" not in table.column_names
+    assert table.num_columns == len(PARQUET_SCHEMA) - 1
 
 
 async def test_archive_period_raises_when_nothing_verifies():
@@ -198,13 +214,13 @@ def test_repair_writes_rows_back_at_the_time_they_were_read():
     assert written["deployment_type"] == ""
 
 
-def test_firmware_version_is_stored_and_not_signed():
-    """The version travels beside the signed reading, so old signatures stay valid."""
-    gateway = _signed_gateway_dict()
+def test_firmware_version_beside_a_version_1_reading_is_stored():
+    """Version 1 does not sign it: it travels beside the reading."""
+    gateway = _signed_gateway_dict(version=1)
     gateway["firmware_version"] = "v1.0.0-alpha.7"
     row = ReadingProcessor(ch_writer=MagicMock(), dedup_cache=MagicMock())._build_row(ReadingIn(**gateway))
     assert dict(zip(CLICKHOUSE_COLUMNS, row))["firmware_version"] == "v1.0.0-alpha.7"
-    assert "firmware_version" not in CANONICAL_FIELDS
+    assert "firmware_version" not in CANONICAL_FIELDS_V1
 
 
 def test_radio_figures_are_stored_and_not_signed():
