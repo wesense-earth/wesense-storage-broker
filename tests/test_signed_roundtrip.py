@@ -216,3 +216,12 @@ def test_radio_figures_are_stored_and_not_signed():
     assert not set(radio) & set(CANONICAL_FIELDS)
     without = dict(zip(CLICKHOUSE_COLUMNS, build(ReadingIn(**_signed_gateway_dict()))))
     assert [without[k] for k in radio] == [None, None, None]
+
+
+@pytest.mark.parametrize("bad", ["x", 10**9, -10**9, float("nan"), float("inf"), 9.5, True, [1]])
+def test_radio_figure_the_database_cannot_hold_is_dropped_not_refused(bad):
+    """Refusing the request would hold back every other reading in the same batch."""
+    reading = ReadingIn(**{**_signed_gateway_dict(), "lora_spreading_factor": bad,
+                           "lora_rssi": bad, "lora_snr": bad})
+    assert reading.lora_spreading_factor is None and reading.lora_rssi is None
+    assert reading.lora_snr == (9.5 if bad == 9.5 else None)
