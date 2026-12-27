@@ -41,6 +41,10 @@ class ReadingIn(BaseModel):
     calibration_status: str = ""
     location_source: str = ""
     firmware_version: str = ""   # not signed
+    # What the network measured of a LoRaWAN uplink; not signed
+    lora_spreading_factor: int | None = None
+    lora_rssi: int | None = None
+    lora_snr: float | None = None
 
     @field_validator(
         "data_source_name", "network_source", "ingestion_node_id", "unit", "geo_country",

@@ -22,6 +22,7 @@ CLICKHOUSE_COLUMNS = [
     "signature", "ingester_id", "key_version", "data_license",
     "signing_payload_version", "public_key",
     "calibration_status", "location_source", "firmware_version",
+    "lora_spreading_factor", "lora_rssi", "lora_snr",
 ]
 
 

@@ -205,3 +205,14 @@ def test_firmware_version_is_stored_and_not_signed():
     row = ReadingProcessor(ch_writer=MagicMock(), dedup_cache=MagicMock())._build_row(ReadingIn(**gateway))
     assert dict(zip(CLICKHOUSE_COLUMNS, row))["firmware_version"] == "v1.0.0-alpha.7"
     assert "firmware_version" not in CANONICAL_FIELDS
+
+
+def test_radio_figures_are_stored_and_not_signed():
+    """What the network measured of a LoRaWAN uplink, not something the sensor said."""
+    radio = {"lora_spreading_factor": 9, "lora_rssi": -112, "lora_snr": -7.5}
+    build = ReadingProcessor(ch_writer=MagicMock(), dedup_cache=MagicMock())._build_row
+    row = dict(zip(CLICKHOUSE_COLUMNS, build(ReadingIn(**{**_signed_gateway_dict(), **radio}))))
+    assert {k: row[k] for k in radio} == radio
+    assert not set(radio) & set(CANONICAL_FIELDS)
+    without = dict(zip(CLICKHOUSE_COLUMNS, build(ReadingIn(**_signed_gateway_dict()))))
+    assert [without[k] for k in radio] == [None, None, None]
