@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from wesense_ingester.ids.reading_id import generate_reading_id
-from wesense_ingester.pipeline import CANONICAL_FIELDS
+from wesense_ingester.pipeline import CANONICAL_FIELDS, CANONICAL_FIELDS_V1
 from wesense_ingester.signing.keys import IngesterKeyManager
 from wesense_ingester.signing.trust import TrustStore
 
@@ -64,6 +64,11 @@ def _parquet_type(name: str) -> pa.DataType:
 PARQUET_SCHEMA = pa.schema(
     [("reading_id", pa.string())] + [(name, _parquet_type(name)) for name in SIGNED_COLUMNS]
 )
+
+# A day with only v1 readings keeps the v1 columns, so every station writes it byte for
+# byte the same whether or not it knows a newer version
+_AFTER_V1 = {_STORAGE_NAME.get(f, f) for f in CANONICAL_FIELDS} - {_STORAGE_NAME.get(f, f) for f in CANONICAL_FIELDS_V1}
+PARQUET_SCHEMA_V1 = pa.schema([field for field in PARQUET_SCHEMA if field.name not in _AFTER_V1])
 
 
 class ParquetArchiveBuilder:
@@ -238,8 +243,11 @@ class ParquetArchiveBuilder:
         """Export readings to a deterministic Parquet file."""
         readings_sorted = sorted(readings, key=lambda r: r.get("reading_id", ""))
 
+        newest = max((int(r.get("signing_payload_version") or 1) for r in readings_sorted), default=1)
+        schema = PARQUET_SCHEMA if newest > 1 else PARQUET_SCHEMA_V1
+
         columns = {}
-        for field in PARQUET_SCHEMA:
+        for field in schema:
             col_name = field.name
             if col_name in NULLABLE_FLOAT_COLUMNS:
                 columns[col_name] = [
@@ -252,7 +260,7 @@ class ParquetArchiveBuilder:
             else:
                 columns[col_name] = [str(r.get(col_name, "") or "") for r in readings_sorted]
 
-        table = pa.table(columns, schema=PARQUET_SCHEMA)
+        table = pa.table(columns, schema=schema)
 
         buf = io.BytesIO()
         pq.write_table(

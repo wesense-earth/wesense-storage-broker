@@ -6,7 +6,7 @@ import json
 import pytest
 import pyarrow.parquet as pq
 
-from wesense_gateway.archive.builder import ParquetArchiveBuilder, PARQUET_SCHEMA, SIGNED_COLUMNS
+from wesense_gateway.archive.builder import ParquetArchiveBuilder, PARQUET_SCHEMA, PARQUET_SCHEMA_V1, SIGNED_COLUMNS
 from wesense_gateway.archive.manifest import (
     build_trust_snapshot,
     compute_readings_hash,
@@ -70,7 +70,7 @@ def test_export_parquet_produces_valid_file():
     # Should be valid Parquet
     table = pq.read_table(io.BytesIO(parquet_bytes))
     assert table.num_rows == 1
-    assert table.num_columns == len(PARQUET_SCHEMA)
+    assert table.num_columns == len(PARQUET_SCHEMA_V1)
     assert table.column("reading_id")[0].as_py() == "abc123"
     assert table.column("value")[0].as_py() == 22.5
 
