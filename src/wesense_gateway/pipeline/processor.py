@@ -116,6 +116,9 @@ class ReadingProcessor:
             reading.calibration_status,
             reading.location_source,
             reading.firmware_version,
+            reading.lora_spreading_factor,
+            reading.lora_rssi,
+            reading.lora_snr,
         )
 
     def get_stats(self) -> dict:

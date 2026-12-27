@@ -41,6 +41,18 @@ class ReadingIn(BaseModel):
     calibration_status: str = ""
     location_source: str = ""
     firmware_version: str = ""   # not signed
+    # What the network measured of a LoRaWAN uplink; not signed
+    lora_spreading_factor: int | None = None
+    lora_rssi: int | None = None
+    lora_snr: float | None = None
+
+    @field_validator("lora_spreading_factor", "lora_rssi", "lora_snr", mode="before")
+    @classmethod
+    def radio_in_range_or_none(cls, v, info):
+        """Dropped rather than refused, so one bad value cannot hold back a batch."""
+        low, high = {"lora_spreading_factor": (5, 12), "lora_rssi": (-200, 50), "lora_snr": (-50, 50)}[info.field_name]
+        ok = type(v) in (int, float) and low <= v <= high and (info.field_name == "lora_snr" or v == int(v))
+        return v if ok else None
 
     @field_validator(
         "data_source_name", "network_source", "ingestion_node_id", "unit", "geo_country",
