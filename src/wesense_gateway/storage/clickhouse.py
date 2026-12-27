@@ -47,7 +47,25 @@ class AsyncClickHouseWriter:
     async def start(self) -> None:
         """Connect to ClickHouse and start periodic flush."""
         self._connect()
+        if self._client:   # a contributor station has no ClickHouse
+            await self._wait_for_schema()
         self._flush_task = asyncio.create_task(self._periodic_flush())
+
+    async def _wait_for_schema(self, attempts: int = 60, delay: float = 5.0) -> None:
+        """Refuse to run against a database that lacks columns this version writes."""
+        table = f"{self._config.clickhouse_database}.{self._config.clickhouse_table}"
+        for attempt in range(attempts):
+            rows = self._client.query(f"DESCRIBE TABLE {table}").result_rows
+            missing = sorted(set(CLICKHOUSE_COLUMNS) - {r[0] for r in rows})
+            if not missing:
+                return
+            if attempt + 1 < attempts:
+                logger.info("Waiting for database upgrades: %s lacks %s", table, ", ".join(missing))
+                await asyncio.sleep(delay)
+        raise RuntimeError(
+            f"{table} lacks {', '.join(missing)}. The database upgrades for this version are not "
+            "applied: run 'git pull' and then 'docker compose up -d' in your wesense folder."
+        )
 
     def _connect(self) -> None:
         """Create ClickHouse client."""
