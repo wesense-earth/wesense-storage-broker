@@ -66,6 +66,16 @@ async def test_two_stations_converge_on_identical_files():
     assert await a.builder.archive_period(*DAY) is None  # nothing new, nothing written
 
 
+async def test_a_peer_merge_does_not_read_the_database():
+    a, b = Station([await _reading(1.0)]), Station([await _reading(2.0)])
+    a.peers = {"b": b}
+    for s in (a, b):
+        await s.builder.archive_period(*DAY)
+    a.builder._query_readings = MagicMock(side_effect=AssertionError("queried"))
+    await Reconciler(a, lambda: a.builder).run_once()
+    assert _values(a) == [1.0, 2.0]
+
+
 async def test_a_reading_gone_from_the_database_stays_in_the_file():
     old, late = await _reading(1.0), await _reading(2.0)
     a = Station([old])
