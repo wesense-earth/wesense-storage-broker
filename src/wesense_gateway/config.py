@@ -23,6 +23,8 @@ class GatewayConfig(BaseSettings):
     # Archive scheduler
     archive_interval_hours: float = 6.0
     archive_start_date: str = ""
+    # How often to fetch from peers the readings their files have and ours lack
+    reconcile_interval_minutes: float = 15.0
 
     # Signing / trust
     key_dir: str = "data/keys"

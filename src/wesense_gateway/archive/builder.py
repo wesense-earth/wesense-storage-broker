@@ -1,6 +1,7 @@
 """Parquet archive builder — exports readings to deterministic Parquet files."""
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from wesense_ingester.ids.reading_id import generate_reading_id
 from wesense_ingester.pipeline import CANONICAL_FIELDS, CANONICAL_FIELDS_V1
@@ -71,12 +73,37 @@ _AFTER_V1 = {_STORAGE_NAME.get(f, f) for f in CANONICAL_FIELDS} - {_STORAGE_NAME
 PARQUET_SCHEMA_V1 = pa.schema([field for field in PARQUET_SCHEMA if field.name not in _AFTER_V1])
 
 
+def row_hash(reading: dict) -> bytes:
+    """Identifies one signed copy of a reading: 32 bytes."""
+    return hashlib.sha256(reading["signature"].encode()).digest()
+
+
+def read_parquet(data: bytes) -> list[dict] | None:
+    """
+    The rows of an archive file, or None for a file this version must not rewrite: one
+    missing signed columns (older format) or holding columns it does not know (newer).
+    """
+    table = pq.read_table(io.BytesIO(data))
+    columns = set(table.column_names)
+    if not set(PARQUET_SCHEMA_V1.names) <= columns <= set(PARQUET_SCHEMA.names):
+        return None
+    return table.to_pylist()
+
+
+def rows_not_held(data: bytes, held: set[bytes]) -> bytes | None:
+    """For a peer: the rows of an archive file whose hashes it does not have, as Parquet."""
+    rows = [r for r in read_parquet(data) or [] if row_hash(r) not in held]
+    return ParquetArchiveBuilder._export_parquet(None, rows) if rows else None
+
+
 class ParquetArchiveBuilder:
     """
     Builds Parquet archives from ClickHouse readings.
 
     Subdivision-level partitioning:
         {country}/{subdivision}/{YYYY}/{MM}/{DD}/readings.parquet
+
+    A file is only ever replaced by one holding all of its rows and more.
     """
 
     def __init__(
@@ -90,96 +117,138 @@ class ParquetArchiveBuilder:
         self._trust_store = trust_store
         self._key_manager = key_manager
         self._backend = backend
+        # Rewriting a file is read, merge, store: one at a time
+        self._lock = asyncio.Lock()
 
     async def archive_period(
-        self, period: str, country: str, subdivision: str
+        self, period: str, country: str, subdivision: str, peer: bytes | None = None
     ) -> dict | None:
         """
-        Archive a single country/subdivision/day.
+        Bring one country/subdivision/day up to date.
 
-        1. Query ClickHouse for signed readings
-        2. Verify signatures
-        3. Build trust snapshot
-        4. Export deterministic Parquet
-        5. Build and sign manifest
-        6. Store all files via backend
+        The file is the rows it already holds, plus any verified reading it lacks from
+        ClickHouse and from `peer` (Parquet rows another station sent).
 
-        Returns the manifest dict, or None if no readings.
+        Returns the new manifest, or None if there was nothing to add.
         """
-        logger.info("Archiving %s/%s/%s", country, subdivision, period)
+        async with self._lock:
+            date_parts = period.split("-")
+            base_path = f"{country}/{subdivision}/{date_parts[0]}/{date_parts[1]}/{date_parts[2]}"
+            existing = await self._backend.retrieve(f"{base_path}/readings.parquet")
 
-        loop = asyncio.get_event_loop()
-        readings = await loop.run_in_executor(
-            None, self._query_readings, period, country, subdivision
-        )
-        if not readings:
-            logger.info("No signed readings for %s/%s/%s — skipping", country, subdivision, period)
+            loop = asyncio.get_event_loop()
+            merged = await loop.run_in_executor(
+                None, self._merge, period, country, subdivision, existing, peer
+            )
+            if merged is None:
+                return None
+            rows, parquet_bytes, failed = merged
+
+            # Trust snapshot — sourced directly from the readings' public_key column.
+            # Makes archives self-contained without any live TrustStore dependency.
+            trust_snapshot = build_trust_snapshot_from_readings(rows)
+            reading_ids = sorted(r["reading_id"] for r in rows)
+            readings_hash = compute_readings_hash(reading_ids)
+            trust_snapshot_json = json.dumps(trust_snapshot, sort_keys=True, indent=2)
+            trust_snapshot_hash = hashlib.sha256(trust_snapshot_json.encode()).hexdigest()
+
+            manifest = build_manifest(
+                period=period,
+                region=country,
+                subdivision=subdivision,
+                verified_count=len(rows),
+                failed_count=failed,
+                readings_hash=readings_hash,
+                trust_snapshot_hash=trust_snapshot_hash,
+                key_manager=self._key_manager,
+            )
+
+            await self._backend.store(f"{base_path}/readings.parquet", parquet_bytes)
+            await self._backend.store(f"{base_path}/trust_snapshot.json", trust_snapshot_json.encode())
+            await self._backend.store(f"{base_path}/manifest.json", json.dumps(manifest, indent=2).encode())
+
+            logger.info(
+                "Archived %s/%s/%s — %d readings, hash=%s...",
+                country, subdivision, period, len(rows), readings_hash[:16],
+            )
+            return manifest
+
+    def _merge(
+        self, period: str, country: str, subdivision: str,
+        existing: bytes | None, peer: bytes | None,
+    ) -> tuple[list[dict], bytes, int] | None:
+        """(all rows, the file, failed count), or None if the file must stay as it is."""
+        key = f"{country}/{subdivision}/{period}"
+        held = read_parquet(existing) if existing else []
+        if held is None:
+            logger.warning("%s: the archive file has a different set of columns; left as it is", key)
             return None
 
-        logger.info("Fetched %d signed readings for %s/%s/%s", len(readings), country, subdivision, period)
-
-        # Verify signatures
-        verified, failed = verify_signatures(readings, self._trust_store)
-        logger.info(
-            "Signature verification: %d verified, %d failed for %s/%s/%s",
-            len(verified), failed, country, subdivision, period,
-        )
-
-        if not verified:
-            raise ArchiveVerificationError(
-                f"{country}/{subdivision}/{period}: none of {failed} signed readings verify, so "
-                "no archive was written. The stored rows differ from what was signed; see "
-                "scripts/repair_signed_fields.py and the Data Integrity docs."
-            )
+        stored = self._query_readings(period, country, subdivision)
+        verified, failed = verify_signatures(stored, self._trust_store)
         if failed:
             logger.warning(
-                "%s/%s/%s: %d of %d signed readings do not verify and are left out of the archive",
-                country, subdivision, period, failed, failed + len(verified),
+                "%s: %d of %d signed readings in the database do not verify and are left out",
+                key, failed, len(stored),
             )
 
-        # Trust snapshot — sourced directly from the readings' public_key column.
-        # Makes archives self-contained without any live TrustStore dependency.
-        trust_snapshot = build_trust_snapshot_from_readings(verified)
+        have = {r["signature"] for r in held}
+        added = []
+        received = self._verify_peer_rows(peer, period, country, subdivision) if peer else []
+        for reading in verified + received:
+            if reading["signature"] not in have:
+                have.add(reading["signature"])
+                added.append(reading)
 
-        # Parquet
-        parquet_bytes = self._export_parquet(verified)
+        if not added:
+            if stored and not verified and not held:
+                raise ArchiveVerificationError(
+                    f"{key}: none of {failed} signed readings verify, so no archive was "
+                    "written. The stored rows differ from what was signed; see "
+                    "scripts/repair_signed_fields.py and the Data Integrity docs."
+                )
+            return None
 
-        # Readings hash
-        reading_ids = sorted(r["reading_id"] for r in verified if r.get("reading_id"))
-        readings_hash = compute_readings_hash(reading_ids)
+        rows = held + added
+        return rows, self._export_parquet(rows), failed
 
-        # Trust snapshot hash
-        trust_snapshot_json = json.dumps(trust_snapshot, sort_keys=True, indent=2)
-        trust_snapshot_hash = hashlib.sha256(trust_snapshot_json.encode()).hexdigest()
+    def _verify_peer_rows(
+        self, data: bytes, period: str, country: str, subdivision: str
+    ) -> list[dict]:
+        """Rows from another station that carry a valid signature and belong in this file."""
+        rows = read_parquet(data)
+        if rows is None:
+            raise ValueError("a peer sent rows with a different set of columns")
 
-        # Manifest
-        manifest = build_manifest(
-            period=period,
-            region=country,
-            subdivision=subdivision,
-            verified_count=len(verified),
-            failed_count=failed,
-            readings_hash=readings_hash,
-            trust_snapshot_hash=trust_snapshot_hash,
-            key_manager=self._key_manager,
-        )
+        candidates = []
+        for reading in rows:
+            try:
+                ts = datetime.fromisoformat(reading["timestamp"])
+                belongs = (
+                    ts.astimezone(timezone.utc).date().isoformat() == period
+                    and reading["geo_country"] == country
+                    and reading["geo_subdivision"] == subdivision
+                    and reading["ingester_id"] and reading["signature"]
+                )
+                # Without a usable key of its own a row cannot be checked at all
+                Ed25519PublicKey.from_public_bytes(base64.b64decode(reading["public_key"], validate=True))
+            except (ValueError, TypeError):
+                belongs = False
+            if belongs:
+                reading["_ts_unix"] = int(ts.timestamp())
+                reading["reading_id"] = generate_reading_id(
+                    reading["device_id"], reading["_ts_unix"],
+                    reading["reading_type"], reading["value"],
+                )
+                candidates.append(reading)
 
-        # Store files via backend
-        date_parts = period.split("-")
-        base_path = f"{country}/{subdivision}/{date_parts[0]}/{date_parts[1]}/{date_parts[2]}"
-
-        blake3_hash = await self._backend.store(f"{base_path}/readings.parquet", parquet_bytes)
-        await self._backend.store(f"{base_path}/trust_snapshot.json", trust_snapshot_json.encode())
-
-        manifest_json = json.dumps(manifest, indent=2)
-        await self._backend.store(f"{base_path}/manifest.json", manifest_json.encode())
-
-        logger.info(
-            "Archived %s/%s/%s — %d readings, hash=%s...",
-            country, subdivision, period, len(verified), readings_hash[:16],
-        )
-
-        return manifest
+        verified, _ = verify_signatures(candidates, self._trust_store)
+        if len(verified) != len(rows):
+            logger.warning(
+                "%s/%s/%s: refused %d of %d rows from a peer",
+                country, subdivision, period, len(rows) - len(verified), len(rows),
+            )
+        return verified
 
     def _query_readings(
         self, period: str, country: str, subdivision: str
@@ -241,7 +310,10 @@ class ParquetArchiveBuilder:
 
     def _export_parquet(self, readings: list[dict]) -> bytes:
         """Export readings to a deterministic Parquet file."""
-        readings_sorted = sorted(readings, key=lambda r: r.get("reading_id", ""))
+        # Two signed copies of one reading share an ID, so the signature breaks the tie
+        readings_sorted = sorted(
+            readings, key=lambda r: (r.get("reading_id", ""), r.get("signature", ""))
+        )
 
         newest = max((int(r.get("signing_payload_version") or 1) for r in readings_sorted), default=1)
         schema = PARQUET_SCHEMA if newest > 1 else PARQUET_SCHEMA_V1

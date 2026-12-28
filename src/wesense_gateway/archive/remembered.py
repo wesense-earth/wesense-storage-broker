@@ -1,4 +1,4 @@
-"""Memory of region-days that cannot be archived, so they are not re-read every cycle."""
+"""Remembers each region-day's database fingerprint, so unchanged days are not re-read."""
 
 import json
 import os
@@ -12,11 +12,12 @@ _VERIFY_REVISION = 1
 _GENERATION = f"{_VERIFY_REVISION}:{CURRENT_CANONICAL_VERSION}:{sorted(CANONICAL_BUILDERS)}"
 
 
-class UnverifiableDays:
+class RememberedDays:
     """
-    "country/subdivision/date" → fingerprint of that day's signed rows when none verified.
+    "country/subdivision/date" → fingerprint of that day's signed rows when it was last
+    dealt with: built into its archive, or found to have no reading that verifies.
 
-    A day is tried again when its fingerprint changes (rows repaired or added).
+    A day is looked at again when its fingerprint changes (rows repaired or added).
     """
 
     def __init__(self, path: Path):

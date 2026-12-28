@@ -7,6 +7,7 @@ builder selected 21 of the canonical columns, so no reading signed since the
 v1 canonical freeze (2026-04-14) verified and no archives were written.
 """
 
+import asyncio
 import base64
 import importlib.util
 import io
@@ -164,6 +165,8 @@ async def test_archive_period_raises_when_nothing_verifies():
 
     builder = ParquetArchiveBuilder.__new__(ParquetArchiveBuilder)
     builder._trust_store = MagicMock()
+    builder._lock = asyncio.Lock()
+    builder._backend = MagicMock(retrieve=AsyncMock(return_value=None))
     builder._query_readings = MagicMock(return_value=readings)
     with pytest.raises(ArchiveVerificationError, match="none of 1 signed readings verify"):
         await builder.archive_period("2025-11-28", "nz", "can")
