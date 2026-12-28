@@ -6,6 +6,10 @@ import time
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response
+
+from wesense_gateway.archive.builder import rows_not_held
+from wesense_gateway.archive.reconcile import READINGS_PATH
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -89,6 +93,29 @@ async def archive_stats(request: Request):
         "total_archived_this_session": sched_stats.get("total_archived", 0),
         "regions": regions,
     }
+
+
+@router.post("/archive/delta/{path:path}")
+async def archive_delta(path: str, request: Request):
+    """
+    The rows of an archive file that the caller lacks.
+
+    The body is the 32-byte hashes of the rows the caller holds. The archive
+    replicator calls this to answer a peer.
+    """
+    if not READINGS_PATH.fullmatch(path):
+        raise HTTPException(status_code=400, detail="Not an archive readings path")
+    body = await request.body()
+    if len(body) % 32:
+        raise HTTPException(status_code=400, detail="Body must be 32-byte hashes")
+    data = await request.app.state.backend.retrieve(path)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Not found: {path}")
+    held = {body[i:i + 32] for i in range(0, len(body), 32)}
+    rows = await asyncio.get_event_loop().run_in_executor(None, rows_not_held, data, held)
+    if rows is None:
+        return Response(status_code=204)
+    return Response(content=rows, media_type="application/octet-stream")
 
 
 @router.post("/archive/trigger")

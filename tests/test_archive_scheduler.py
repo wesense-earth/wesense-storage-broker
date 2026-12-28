@@ -36,3 +36,21 @@ async def test_unverifiable_day_is_retried_only_when_its_rows_change(tmp_path):
         await repaired._run_cycle()
         assert builder.archive_period.await_count == 1
         assert repaired.get_stats()["unverifiable_region_days"] == 0
+
+
+async def test_a_built_day_is_rebuilt_when_its_rows_change_or_its_file_is_gone(tmp_path):
+    builder = MagicMock()
+    builder.archive_period = AsyncMock(return_value={"manifest": True})
+    have_file = {"nz/auk": {"2026-07-01"}}
+
+    with patch.object(scheduler_module, "ParquetArchiveBuilder", return_value=builder):
+        async def cycle(fingerprint, files):
+            s = _scheduler(tmp_path, fingerprint)
+            s._backend.get_all_archived_dates = AsyncMock(return_value=files)
+            await s._run_cycle()
+            return builder.archive_period.await_count
+
+        assert await cycle(111, {}) == 1
+        assert await cycle(111, have_file) == 1
+        assert await cycle(222, have_file) == 2
+        assert await cycle(222, {}) == 3

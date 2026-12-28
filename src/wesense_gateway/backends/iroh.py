@@ -97,6 +97,20 @@ class IrohBackend(StorageBackend):
         response.raise_for_status()
         return {region: set(dates) for region, dates in response.json().items()}
 
+    async def differing(self) -> list[dict]:
+        """Readings files that a peer holds in another version."""
+        response = await self._client.get("/differing")
+        response.raise_for_status()
+        return response.json()
+
+    async def delta(self, path: str, peer: str, held: bytes) -> bytes:
+        """The peer's rows of `path` whose hashes are not in `held`; empty if none."""
+        response = await self._client.post(
+            f"/delta/{path}", params={"peer": peer}, content=held, timeout=300.0
+        )
+        response.raise_for_status()
+        return response.content
+
     async def close(self) -> None:
         """Close the HTTP client."""
         await self._client.aclose()

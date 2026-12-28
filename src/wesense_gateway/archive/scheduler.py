@@ -16,7 +16,8 @@ from wesense_gateway.archive.builder import (
     ArchiveVerificationError,
     ParquetArchiveBuilder,
 )
-from wesense_gateway.archive.unverifiable import UnverifiableDays
+from wesense_gateway.archive.reconcile import reconcile_loop
+from wesense_gateway.archive.remembered import RememberedDays
 from wesense_gateway.backends.base import StorageBackend
 from wesense_gateway.config import GatewayConfig
 
@@ -29,9 +30,9 @@ class ArchiveScheduler:
 
     Each cycle:
     1. Query ClickHouse once for every region-day with signed readings, with a fingerprint
-    2. Subtract already-archived dates via backend
-    3. For each gap: build and store Parquet archive, unless it failed verification
-       before and its rows have not changed since
+    2. Bring up to date, newest first, each day with no file or a changed fingerprint
+
+    A second task exchanges readings with peers (see reconcile.py).
     """
 
     def __init__(self, config: GatewayConfig, backend: StorageBackend):
@@ -43,8 +44,11 @@ class ArchiveScheduler:
         self._key_manager: IngesterKeyManager | None = None
         self._last_cycle: str = ""
         self._total_archived: int = 0
-        # Region-days with signed readings of which none verify, kept on disk
-        self._unverifiable = UnverifiableDays(
+        self._builder: ParquetArchiveBuilder | None = None
+        self._reconcile_task: asyncio.Task | None = None
+        # Fingerprints kept on disk: days built, and days of which no reading verifies
+        self._built = RememberedDays(Path(config.archive_data_dir) / "built.json")
+        self._unverifiable = RememberedDays(
             Path(config.archive_data_dir) / "unverifiable.json"
         )
 
@@ -74,6 +78,9 @@ class ArchiveScheduler:
         self._key_manager.load_or_generate()
 
         self._task = asyncio.create_task(self._loop())
+        self._reconcile_task = asyncio.create_task(
+            reconcile_loop(self._backend, self.builder, self._config.reconcile_interval_minutes)
+        )
         logger.info(
             "Archive scheduler started (interval=%sh)", self._config.archive_interval_hours
         )
@@ -109,55 +116,40 @@ class ArchiveScheduler:
             return
 
         logger.info("Regions with signed data: %d", len(regions))
-        archived_by_region = await self._backend.get_all_archived_dates()
-        failed = skipped = 0
-
-        builder = ParquetArchiveBuilder(
-            ch_client=self._ch_client,
-            trust_store=self._trust_store,
-            key_manager=self._key_manager,
-            backend=self._backend,
-        )
-
+        archived = await self._backend.get_all_archived_dates()
+        pending = []
+        skipped = 0
         for (country, subdivision), days in regions.items():
-            archived = archived_by_region.get(f"{country}/{subdivision}", set())
-            missing = []
-            for period in sorted(set(days) - archived):
-                if self._unverifiable.unchanged(f"{country}/{subdivision}/{period}", days[period]):
-                    skipped += 1
-                else:
-                    missing.append(period)
-
-            if not missing:
-                continue
-
-            logger.info(
-                "%s/%s: %d to archive of %d total days",
-                country, subdivision, len(missing), len(days),
-            )
-
-            for i, period in enumerate(missing, 1):
+            for period, fingerprint in days.items():
                 key = f"{country}/{subdivision}/{period}"
-                try:
-                    manifest = await builder.archive_period(period, country, subdivision)
-                    self._unverifiable.discard(key)
-                    if manifest:
-                        self._total_archived += 1
-                    logger.info(
-                        "%s/%s: archived %d/%d (%s)",
-                        country, subdivision, i, len(missing), period,
-                    )
-                except ArchiveVerificationError as e:
-                    self._unverifiable.add(key, days[period])
-                    failed += 1
-                    logger.error("Not archived: %s", e)
-                except Exception as e:
-                    logger.error(
-                        "Failed to archive %s/%s/%s: %s",
-                        country, subdivision, period, e, exc_info=True,
-                    )
+                if self._unverifiable.unchanged(key, fingerprint):
+                    skipped += 1
+                elif not (self._built.unchanged(key, fingerprint)
+                          and period in archived.get(f"{country}/{subdivision}", ())):
+                    pending.append((period, country, subdivision, fingerprint))
+        pending.sort(reverse=True)  # newest days first
+        logger.info("Region-days to bring up to date: %d", len(pending))
 
-            self._unverifiable.save()
+        failed = 0
+        for i, (period, country, subdivision, fingerprint) in enumerate(pending, 1):
+            key = f"{country}/{subdivision}/{period}"
+            try:
+                manifest = await self.builder().archive_period(period, country, subdivision)
+                self._unverifiable.discard(key)
+                self._built.add(key, fingerprint)
+                if manifest:
+                    self._total_archived += 1
+            except ArchiveVerificationError as e:
+                self._unverifiable.add(key, fingerprint)
+                failed += 1
+                logger.error("Not archived: %s", e)
+            except Exception as e:
+                logger.error("Failed to archive %s: %s", key, e, exc_info=True)
+
+            if i % 100 == 0 or i == len(pending):
+                self._built.save()
+                self._unverifiable.save()
+                logger.info("Archive cycle: %d of %d region-days done", i, len(pending))
 
         if failed or skipped:
             logger.error(
@@ -168,6 +160,17 @@ class ArchiveScheduler:
             )
         else:
             logger.info("Archive cycle complete")
+
+    def builder(self) -> ParquetArchiveBuilder:
+        """The one builder: it serialises every write to an archive file."""
+        if self._builder is None:
+            self._builder = ParquetArchiveBuilder(
+                ch_client=self._ch_client,
+                trust_store=self._trust_store,
+                key_manager=self._key_manager,
+                backend=self._backend,
+            )
+        return self._builder
 
     def _get_signed_days(
         self, start: date | None, end: date
@@ -214,11 +217,12 @@ class ArchiveScheduler:
         }
 
     async def stop(self) -> None:
-        """Cancel the background task."""
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        """Cancel the background tasks."""
+        for task in (self._task, self._reconcile_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._task = self._reconcile_task = None
