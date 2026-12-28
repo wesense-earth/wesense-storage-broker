@@ -30,7 +30,10 @@ class Reconciler:
         self._done: dict[tuple[str, str], tuple[str, str]] = {}
 
     async def run_once(self) -> None:
-        differing = await self._backend.differing()
+        # Newest days first: the path ends {YYYY}/{MM}/{DD}/readings.parquet
+        differing = sorted(
+            await self._backend.differing(), key=lambda d: d["path"].split("/")[2:], reverse=True
+        )
         failed, last_error = 0, None
         for entry in differing:
             key = (entry["path"], entry["peer"])
