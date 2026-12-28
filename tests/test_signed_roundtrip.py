@@ -106,7 +106,7 @@ async def _store_and_read_back(gateway: dict) -> list[dict]:
     ch.query.return_value.result_rows = [tuple(stored[c] for c in SIGNED_COLUMNS)]
     builder = ParquetArchiveBuilder.__new__(ParquetArchiveBuilder)
     builder._ch = ch
-    return builder._query_readings("2025-11-28", "nz", "can")
+    return builder._query_readings("2025-11-28", "nz", stored["geo_subdivision"])
 
 
 def test_broker_stores_every_signed_field():

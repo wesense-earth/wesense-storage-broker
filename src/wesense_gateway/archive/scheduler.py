@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
 
 import clickhouse_connect
@@ -22,6 +23,10 @@ from wesense_gateway.backends.base import StorageBackend
 from wesense_gateway.config import GatewayConfig
 
 logger = logging.getLogger(__name__)
+
+
+# Enough to share one month scan, few enough to hold in the broker's memory
+REGIONS_PER_QUERY = 50
 
 
 class ArchiveScheduler:
@@ -130,26 +135,40 @@ class ArchiveScheduler:
         pending.sort(reverse=True)  # newest days first
         logger.info("Region-days to bring up to date: %d", len(pending))
 
-        failed = 0
-        for i, (period, country, subdivision, fingerprint) in enumerate(pending, 1):
-            key = f"{country}/{subdivision}/{period}"
-            try:
-                manifest = await self.builder().archive_period(period, country, subdivision)
-                self._unverifiable.discard(key)
-                self._built.add(key, fingerprint)
-                if manifest:
-                    self._total_archived += 1
-            except ArchiveVerificationError as e:
-                self._unverifiable.add(key, fingerprint)
-                failed += 1
-                logger.error("Not archived: %s", e)
-            except Exception as e:
-                logger.error("Failed to archive %s: %s", key, e, exc_info=True)
-
-            if i % 100 == 0 or i == len(pending):
+        failed = done = 0
+        loop = asyncio.get_event_loop()
+        for period, group in groupby(pending, key=lambda p: p[0]):
+            group = list(group)
+            for start_at in range(0, len(group), REGIONS_PER_QUERY):
+                batch = group[start_at:start_at + REGIONS_PER_QUERY]
+                builder = self.builder()
+                try:
+                    rows = await loop.run_in_executor(
+                        None, builder._query_day, period, [(c, s) for _, c, s, _ in batch]
+                    )
+                except Exception as e:
+                    logger.error("Failed to read %s from ClickHouse: %s", period, e, exc_info=True)
+                    continue
+                for _, country, subdivision, fingerprint in batch:
+                    key = f"{country}/{subdivision}/{period}"
+                    try:
+                        manifest = await builder.archive_period(
+                            period, country, subdivision, stored=rows.get((country, subdivision), [])
+                        )
+                        self._unverifiable.discard(key)
+                        self._built.add(key, fingerprint)
+                        if manifest:
+                            self._total_archived += 1
+                    except ArchiveVerificationError as e:
+                        self._unverifiable.add(key, fingerprint)
+                        failed += 1
+                        logger.error("Not archived: %s", e)
+                    except Exception as e:
+                        logger.error("Failed to archive %s: %s", key, e, exc_info=True)
+                done += len(batch)
                 self._built.save()
                 self._unverifiable.save()
-                logger.info("Archive cycle: %d of %d region-days done", i, len(pending))
+                logger.info("Archive cycle: %d of %d region-days done", done, len(pending))
 
         if failed or skipped:
             logger.error(

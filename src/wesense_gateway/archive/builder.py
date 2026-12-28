@@ -121,13 +121,15 @@ class ParquetArchiveBuilder:
         self._lock = asyncio.Lock()
 
     async def archive_period(
-        self, period: str, country: str, subdivision: str, peer: bytes | None = None
+        self, period: str, country: str, subdivision: str,
+        peer: bytes | None = None, stored: list[dict] | None = None,
     ) -> dict | None:
         """
         Bring one country/subdivision/day up to date.
 
         The file is the rows it already holds, plus any verified reading it lacks from
-        ClickHouse and from `peer` (Parquet rows another station sent).
+        ClickHouse (`stored`, if the caller has read them) or from `peer` (Parquet rows
+        another station sent). A peer merge leaves the database to the scheduler.
 
         Returns the new manifest, or None if there was nothing to add.
         """
@@ -138,7 +140,7 @@ class ParquetArchiveBuilder:
 
             loop = asyncio.get_event_loop()
             merged = await loop.run_in_executor(
-                None, self._merge, period, country, subdivision, existing, peer
+                None, self._merge, period, country, subdivision, existing, peer, stored
             )
             if merged is None:
                 return None
@@ -175,7 +177,7 @@ class ParquetArchiveBuilder:
 
     def _merge(
         self, period: str, country: str, subdivision: str,
-        existing: bytes | None, peer: bytes | None,
+        existing: bytes | None, peer: bytes | None, stored: list[dict] | None,
     ) -> tuple[list[dict], bytes, int] | None:
         """(all rows, the file, failed count), or None if the file must stay as it is."""
         key = f"{country}/{subdivision}/{period}"
@@ -184,7 +186,10 @@ class ParquetArchiveBuilder:
             logger.warning("%s: the archive file has a different set of columns; left as it is", key)
             return None
 
-        stored = self._query_readings(period, country, subdivision)
+        if peer is not None:
+            stored = []
+        elif stored is None:
+            stored = self._query_readings(period, country, subdivision)
         verified, failed = verify_signatures(stored, self._trust_store)
         if failed:
             logger.warning(
@@ -253,21 +258,24 @@ class ParquetArchiveBuilder:
     def _query_readings(
         self, period: str, country: str, subdivision: str
     ) -> list[dict]:
-        """Query ClickHouse for signed readings for a country/subdivision/day.
+        """Signed readings for one country/subdivision/day."""
+        return self._query_day(period, [(country, subdivision)]).get((country, subdivision), [])
 
-        All accepted readings are archived (both locally ingested and
-        P2P-received). Stations running the same canonical version produce
-        byte-identical archives; iroh gossip deduplicates. Older stations
-        reject newer readings at ingestion (forward rejection), so they
-        never produce divergent archives.
+    def _query_day(
+        self, period: str, regions: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], list[dict]]:
+        """Query ClickHouse for the signed readings of one day in the given regions.
+
+        One query for many regions: each scans the whole month, so asking region by
+        region repeats that scan. All accepted readings are archived (both locally
+        ingested and P2P-received).
         """
         columns = SIGNED_COLUMNS
         query = f"""
             SELECT {", ".join(columns)}
             FROM sensor_readings FINAL
             WHERE toDate(timestamp) = {{period:String}}
-              AND geo_country = {{country:String}}
-              AND geo_subdivision = {{subdivision:String}}
+              AND concat(geo_country, '/', geo_subdivision) IN {{regions:Array(String)}}
               AND signature != ''
             ORDER BY device_id, reading_type, timestamp
         """
@@ -275,13 +283,12 @@ class ParquetArchiveBuilder:
             query,
             parameters={
                 "period": period,
-                "country": country,
-                "subdivision": subdivision,
+                "regions": [f"{country}/{subdivision}" for country, subdivision in regions],
             },
             settings=BACKGROUND_QUERY_SETTINGS,
         )
 
-        readings = []
+        readings: dict[tuple[str, str], list[dict]] = {}
         for row in result.result_rows:
             reading = dict(zip(columns, row))
 
@@ -304,7 +311,8 @@ class ParquetArchiveBuilder:
                 reading["reading_type"],
                 reading["value"],
             )
-            readings.append(reading)
+            key = (reading["geo_country"], reading["geo_subdivision"])
+            readings.setdefault(key, []).append(reading)
 
         return readings
 
