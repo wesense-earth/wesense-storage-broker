@@ -92,11 +92,13 @@ def sign_database(config: GatewayConfig, keys, apply: bool) -> Counter:
                         logger.debug("Cannot sign %s %s: %s", row.get("device_id"), row["timestamp"], e)
                         continue
                     counts["signed"] += 1
+                    if not apply:
+                        continue
                     pending.append(tuple(new[c] for c in columns))
-                    if apply and len(pending) >= INSERT_BATCH:
+                    if len(pending) >= INSERT_BATCH:
                         writer.insert(table, pending, column_names=columns)
                         pending = []
-        if apply and pending:
+        if pending:
             writer.insert(table, pending, column_names=columns)
         logger.info("%s: %s", month, dict(counts))
     return counts
