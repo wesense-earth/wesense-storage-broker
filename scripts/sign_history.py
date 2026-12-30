@@ -38,9 +38,11 @@ from wesense_gateway.archive.builder import ParquetArchiveBuilder, read_parquet
 from wesense_gateway.backends.iroh import IrohBackend
 from wesense_gateway.config import GatewayConfig
 
-from repair_signed_fields import INSERT_BATCH, as_utc, connect, verifies
+from wesense_gateway.stored_rows import as_utc, connect, verifies
 
 logger = logging.getLogger("sign_history")
+
+INSERT_BATCH = 50_000
 
 
 def signed(row: dict, keys: IngesterKeyManager) -> dict:
