@@ -7,12 +7,14 @@ from itertools import groupby
 from pathlib import Path
 
 import clickhouse_connect
+import pyarrow
 
 from wesense_ingester.signing.keys import IngesterKeyManager, KeyConfig
 from wesense_ingester.signing.trust import TrustStore
 
 from wesense_gateway.archive import BACKGROUND_QUERY_SETTINGS
 from wesense_gateway.archive.builder import (
+    PARQUET_SCHEMA,
     SIGNED_COLUMNS,
     ArchiveVerificationError,
     ParquetArchiveBuilder,
@@ -27,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 # Enough to share one month scan, few enough to hold in the broker's memory
 REGIONS_PER_QUERY = 50
+
+# What this station writes. When it changes, every file is written again.
+FILE_FORMAT = f"pyarrow {pyarrow.__version__}: {','.join(PARQUET_SCHEMA.names)}"
 
 
 class ArchiveScheduler:
@@ -91,7 +96,12 @@ class ArchiveScheduler:
         )
 
     async def _loop(self) -> None:
-        """Run archive cycles on interval."""
+        """Bring the files to this format, then run archive cycles on interval."""
+        try:
+            await self.upgrade_files()
+        except Exception as e:
+            logger.error("Upgrading archive files failed; it runs again at the next start: %s", e, exc_info=True)
+
         while True:
             try:
                 await self._run_cycle()
@@ -99,6 +109,32 @@ class ArchiveScheduler:
                 logger.error("Archive cycle failed: %s", e, exc_info=True)
 
             await asyncio.sleep(self._config.archive_interval_hours * 3600)
+
+    async def upgrade_files(self) -> None:
+        """Write every file this station holds in the current format, once per format."""
+        marker = Path(self._config.archive_data_dir) / "format.txt"
+        if marker.exists() and marker.read_text() == FILE_FORMAT:
+            return
+        archived = await self._backend.get_all_archived_dates()
+        total = sum(len(days) for days in archived.values())
+        logger.info("Writing %d archive files in the current format", total)
+        done = failed = 0
+        for region, days in archived.items():
+            country, subdivision = region.split("/")
+            for period in days:
+                try:
+                    await self.builder().reencode(period, country, subdivision)
+                except Exception as e:
+                    failed += 1
+                    logger.error("Failed to upgrade %s/%s: %s", region, period, e)
+                done += 1
+                if done % 5000 == 0:
+                    logger.info("Upgraded %d of %d files", done, total)
+        if failed:
+            raise RuntimeError(f"{failed} of {total} files were not upgraded")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(FILE_FORMAT)
+        logger.info("All %d archive files are in the current format", total)
 
     async def _run_cycle(self) -> None:
         """Execute a single gap-aware archive cycle."""

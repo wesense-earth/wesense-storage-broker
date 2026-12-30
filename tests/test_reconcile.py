@@ -8,6 +8,7 @@ import pyarrow.parquet as pq
 
 from wesense_gateway.archive.builder import ParquetArchiveBuilder, read_parquet, rows_not_held
 from wesense_gateway.archive.reconcile import Reconciler
+from wesense_gateway.archive.scheduler import ArchiveScheduler
 from tests.test_signed_roundtrip import _signed_gateway_dict, _store_and_read_back
 
 DAY = ("2025-11-28", "nz", "can")
@@ -123,3 +124,54 @@ async def test_a_file_with_columns_this_version_cannot_keep_is_left_alone():
     assert read_parquet(a.files[PATH]) is None
     assert await a.builder.archive_period(*DAY) is None
     assert a.files[PATH] == buf.getvalue()
+
+
+async def test_a_file_in_an_older_format_is_rewritten_with_its_rows():
+    a = Station([await _reading(1.0)])
+    await a.builder.archive_period(*DAY)
+    current = a.files[PATH]
+    older = io.BytesIO()
+    pq.write_table(pq.read_table(io.BytesIO(current)).drop(["sensor_model", "location_source"]), older)
+    a.files[PATH] = older.getvalue()
+
+    await a.builder.reencode(*DAY)
+
+    table = pq.read_table(io.BytesIO(a.files[PATH]))
+    assert table.column_names == pq.read_table(io.BytesIO(current)).column_names
+    assert table.column("value").to_pylist() == [1.0]
+
+
+async def test_a_copy_that_cannot_be_verified_gives_way_to_a_verified_one():
+    good = await _reading(1.0)
+    keyless = dict(good, public_key="", signature="00")
+    alone = dict(await _reading(2.0), public_key="", signature="11")
+    a = Station([keyless, alone])
+    await a.builder.archive_period(*DAY)
+    a.builder._query_readings = lambda *day: [dict(good), dict(alone)]
+
+    await a.builder.archive_period(*DAY)
+
+    signatures = pq.read_table(io.BytesIO(a.files[PATH])).column("signature").to_pylist()
+    assert sorted(signatures) == sorted([good["signature"], "11"])
+
+
+async def test_every_file_is_rewritten_once_when_the_format_changes(tmp_path):
+    a = Station([await _reading(1.0)])
+    await a.builder.archive_period(*DAY)
+    current = a.files[PATH]
+    older = io.BytesIO()
+    pq.write_table(pq.read_table(io.BytesIO(current)), older, compression="snappy")
+    a.files[PATH] = older.getvalue()
+
+    async def archived():
+        return {"nz/can": {DAY[0]}}
+    a.get_all_archived_dates = archived
+    scheduler = ArchiveScheduler(MagicMock(archive_data_dir=str(tmp_path)), a)
+    scheduler._builder = a.builder
+
+    await scheduler.upgrade_files()
+    assert a.files[PATH] == current
+
+    a.files[PATH] = older.getvalue()
+    await scheduler.upgrade_files()  # this format is done: nothing is read again
+    assert a.files[PATH] == older.getvalue()
