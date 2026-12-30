@@ -175,6 +175,21 @@ class ParquetArchiveBuilder:
             )
             return manifest
 
+    async def reencode(self, period: str, country: str, subdivision: str) -> None:
+        """
+        Write the file again from its own rows, if this station would write them
+        differently: the bytes depend on the Parquet writer's version as well as the rows.
+        """
+        async with self._lock:
+            path = f"{country}/{subdivision}/{period.replace('-', '/')}/readings.parquet"
+            existing = await self._backend.retrieve(path)
+            rows = read_parquet(existing) if existing else None
+            if rows is None:
+                return
+            data = await asyncio.get_event_loop().run_in_executor(None, self._export_parquet, rows)
+            if data != existing:
+                await self._backend.store(path, data)
+
     def _merge(
         self, period: str, country: str, subdivision: str,
         existing: bytes | None, peer: bytes | None, stored: list[dict] | None,

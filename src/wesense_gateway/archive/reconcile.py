@@ -62,11 +62,10 @@ class Reconciler:
         if rows is None:
             return  # a file this version must not rewrite
         new = await self._backend.delta(path, peer, b"".join(map(row_hash, rows)))
-        if new:
-            period = f"{match['year']}-{match['month']}-{match['day']}"
-            await self._builder().archive_period(
-                period, match["country"], match["subdivision"], peer=new
-            )
+        day = (f"{match['year']}-{match['month']}-{match['day']}", match["country"], match["subdivision"])
+        if not (new and await self._builder().archive_period(*day, peer=new)):
+            # Nothing to add, yet the files differ: they may be one set of rows written two ways
+            await self._builder().reencode(*day)
 
 
 async def reconcile_loop(backend, builder, interval_minutes: float) -> None:
