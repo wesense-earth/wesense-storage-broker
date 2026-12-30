@@ -80,12 +80,12 @@ def row_hash(reading: dict) -> bytes:
 
 def read_parquet(data: bytes) -> list[dict] | None:
     """
-    The rows of an archive file, or None for a file this version must not rewrite: one
-    missing signed columns (older format) or holding columns it does not know (newer).
+    The rows of an archive file, in this or an older format, or None for one holding
+    columns this version does not know (newer), which it must not rewrite.
     """
     table = pq.read_table(io.BytesIO(data))
     columns = set(table.column_names)
-    if not set(PARQUET_SCHEMA_V1.names) <= columns <= set(PARQUET_SCHEMA.names):
+    if not {"reading_id", "signature"} <= columns <= set(PARQUET_SCHEMA.names):
         return None
     return table.to_pylist()
 
@@ -103,7 +103,8 @@ class ParquetArchiveBuilder:
     Subdivision-level partitioning:
         {country}/{subdivision}/{YYYY}/{MM}/{DD}/readings.parquet
 
-    A file is only ever replaced by one holding all of its rows and more.
+    A file is only ever replaced by one holding all of its readings. A signed copy that
+    cannot be verified gives way to a verified copy of the same reading.
     """
 
     def __init__(
@@ -229,8 +230,21 @@ class ParquetArchiveBuilder:
                 )
             return None
 
-        rows = held + added
+        rows = self._without_superseded(held + added)
         return rows, self._export_parquet(rows), failed
+
+    def _without_superseded(self, rows: list[dict]) -> list[dict]:
+        """Drop each copy that does not verify where another copy of its reading does."""
+        keyed = []
+        for row in rows:
+            if row.get("public_key"):
+                ts = row.get("_ts_unix")
+                keyed.append(row if ts is not None else
+                             {**row, "_ts_unix": int(datetime.fromisoformat(row["timestamp"]).timestamp())})
+        verified, _ = verify_signatures(keyed, self._trust_store)
+        good = {r["signature"] for r in verified}
+        readings = {r["reading_id"] for r in verified}
+        return [r for r in rows if r["signature"] in good or r["reading_id"] not in readings]
 
     def _verify_peer_rows(
         self, data: bytes, period: str, country: str, subdivision: str
