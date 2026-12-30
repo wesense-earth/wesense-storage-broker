@@ -175,3 +175,16 @@ async def test_every_file_is_rewritten_once_when_the_format_changes(tmp_path):
     a.files[PATH] = older.getvalue()
     await scheduler.upgrade_files()  # this format is done: nothing is read again
     assert a.files[PATH] == older.getvalue()
+
+
+async def test_an_unverifiable_copy_is_kept_unless_nothing_of_it_would_be_lost():
+    good = await _reading(1.0)
+    differs = dict(good, public_key="", signature="00", node_name="somewhere else")
+    junk_key = dict(await _reading(2.0), public_key="not a key", signature="11", node_name="")
+    builder = Station([]).builder
+
+    kept = builder._without_superseded([differs, dict(good)])
+    assert [r["signature"] for r in kept] == ["00", good["signature"]]
+
+    other = dict(junk_key, signature="22", public_key="")
+    assert builder._without_superseded([junk_key, other]) == [junk_key, other]
