@@ -45,8 +45,22 @@ logger = logging.getLogger("sign_history")
 INSERT_BATCH = 50_000
 
 
+# Text columns that can hold NULL. An archive file writes NULL as "", so that is what is signed.
+NULLABLE_TEXT = ("node_name", "node_info", "node_info_url")
+
+
+def without_nulls(row: dict) -> dict:
+    return {**row, **{c: "" for c in NULLABLE_TEXT if c in row and row[c] is None}}
+
+
+def is_signed(row: dict) -> bool:
+    """Whether the row verifies as an archive file would hold it."""
+    return verifies(without_nulls(row))
+
+
 def signed(row: dict, keys: IngesterKeyManager) -> dict:
     """The row, signed as stored. `row["timestamp"]` is a datetime."""
+    row = without_nulls(row)
     version = int(row.get("signing_payload_version") or 1)
     if row.get("firmware_version"):
         version = max(version, 2)  # version 1 does not cover the firmware version
@@ -82,7 +96,7 @@ def sign_database(config: GatewayConfig, keys, apply: bool) -> Counter:
                 for values in block:
                     row = dict(zip(columns, values))
                     row["timestamp"] = as_utc(row["timestamp"])
-                    if verifies(row):
+                    if is_signed(row):
                         counts["already_verify"] += 1
                         continue
                     try:
