@@ -188,3 +188,15 @@ async def test_an_unverifiable_copy_is_kept_unless_nothing_of_it_would_be_lost()
 
     other = dict(junk_key, signature="22", public_key="")
     assert builder._without_superseded([junk_key, other]) == [junk_key, other]
+
+
+async def test_rewriting_a_file_drops_a_copy_that_only_wrote_missing_altitude_as_zero():
+    good = await _reading(1.0, altitude=None)
+    older = dict(good, public_key="", signature="00", altitude=0.0)
+    a = Station([older, good])
+    await a.builder.archive_period(*DAY)
+    a.files[PATH] = a.builder._export_parquet([older, good])
+
+    await a.builder.reencode(*DAY)
+
+    assert pq.read_table(io.BytesIO(a.files[PATH])).column("signature").to_pylist() == [good["signature"]]
