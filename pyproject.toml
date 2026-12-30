@@ -11,7 +11,8 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "clickhouse-connect>=0.8.0",
-    "pyarrow>=14.0.0",
+    # Exact: stations must write the same rows as the same bytes
+    "pyarrow==27.0.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "cryptography>=42.0.0",

@@ -76,6 +76,23 @@ async def test_a_peer_merge_does_not_read_the_database():
     assert _values(a) == [1.0, 2.0]
 
 
+async def test_the_same_readings_written_differently_end_as_the_same_bytes():
+    one, two = await _reading(1.0), await _reading(2.0)
+    a, b = Station([one, two]), Station([one, two])
+    a.peers, b.peers = {"b": b}, {"a": a}
+    for s in (a, b):
+        await s.builder.archive_period(*DAY)
+    current = a.files[PATH]
+    other = io.BytesIO()  # the same rows as another version of the Parquet writer might put them
+    pq.write_table(pq.read_table(io.BytesIO(current)), other, compression="snappy")
+    a.files[PATH] = other.getvalue()
+
+    await Reconciler(a, lambda: a.builder).run_once()
+    await Reconciler(b, lambda: b.builder).run_once()
+
+    assert a.files[PATH] == b.files[PATH] == current
+
+
 async def test_a_reading_gone_from_the_database_stays_in_the_file():
     old, late = await _reading(1.0), await _reading(2.0)
     a = Station([old])
