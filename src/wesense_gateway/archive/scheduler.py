@@ -31,7 +31,8 @@ logger = logging.getLogger(__name__)
 REGIONS_PER_QUERY = 50
 
 # What this station writes. When it changes, every file is written again.
-FILE_FORMAT = f"pyarrow {pyarrow.__version__}: {','.join(PARQUET_SCHEMA.names)}"
+# The rules number goes up when the same rows would be written differently
+FILE_FORMAT = f"rules 2, pyarrow {pyarrow.__version__}: {','.join(PARQUET_SCHEMA.names)}"
 
 
 class ArchiveScheduler:

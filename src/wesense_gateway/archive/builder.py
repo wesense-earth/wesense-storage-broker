@@ -82,12 +82,18 @@ def _own_key(row: dict) -> Ed25519PublicKey | None:
 
 
 def _keeps_values(new: dict, old: dict) -> bool:
-    # The timestamp is part of the reading ID, which the two already share
-    return all(
-        new.get(c) == old[c]
-        for c in SIGNED_COLUMNS
-        if c not in SIGNATURE_COLUMNS and c != "timestamp" and old.get(c) not in (None, "")
-    )
+    for c in SIGNED_COLUMNS:
+        # The timestamp is part of the reading ID, which the two already share
+        if c in SIGNATURE_COLUMNS or c == "timestamp" or old.get(c) in (None, ""):
+            continue
+        a, b = new.get(c), old[c]
+        if a == b or (a != a and b != b):  # NaN
+            continue
+        # Earlier file formats wrote a missing position as 0
+        if a is None and b == 0 and c in NULLABLE_FLOAT_COLUMNS:
+            continue
+        return False
+    return True
 
 
 def row_hash(reading: dict) -> bytes:
@@ -196,7 +202,8 @@ class ParquetArchiveBuilder:
     async def reencode(self, period: str, country: str, subdivision: str) -> None:
         """
         Write the file again from its own rows, if this station would write them
-        differently: the bytes depend on the Parquet writer's version as well as the rows.
+        differently: superseded copies are dropped, and the bytes depend on the
+        Parquet writer's version as well as the rows.
         """
         async with self._lock:
             path = f"{country}/{subdivision}/{period.replace('-', '/')}/readings.parquet"
@@ -204,7 +211,9 @@ class ParquetArchiveBuilder:
             rows = read_parquet(existing) if existing else None
             if rows is None:
                 return
-            data = await asyncio.get_event_loop().run_in_executor(None, self._export_parquet, rows)
+            data = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: self._export_parquet(self._without_superseded(rows))
+            )
             if data != existing:
                 await self._backend.store(path, data)
 
