@@ -73,6 +73,23 @@ _AFTER_V1 = {_STORAGE_NAME.get(f, f) for f in CANONICAL_FIELDS} - {_STORAGE_NAME
 PARQUET_SCHEMA_V1 = pa.schema([field for field in PARQUET_SCHEMA if field.name not in _AFTER_V1])
 
 
+def _own_key(row: dict) -> Ed25519PublicKey | None:
+    """The row's public key, or None where it has none that can be used."""
+    try:
+        return Ed25519PublicKey.from_public_bytes(base64.b64decode(row["public_key"], validate=True))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _keeps_values(new: dict, old: dict) -> bool:
+    # The timestamp is part of the reading ID, which the two already share
+    return all(
+        new.get(c) == old[c]
+        for c in SIGNED_COLUMNS
+        if c not in SIGNATURE_COLUMNS and c != "timestamp" and old.get(c) not in (None, "")
+    )
+
+
 def row_hash(reading: dict) -> bytes:
     """Identifies one signed copy of a reading: 32 bytes."""
     return hashlib.sha256(reading["signature"].encode()).digest()
@@ -104,7 +121,7 @@ class ParquetArchiveBuilder:
         {country}/{subdivision}/{YYYY}/{MM}/{DD}/readings.parquet
 
     A file is only ever replaced by one holding all of its readings. A signed copy that
-    cannot be verified gives way to a verified copy of the same reading.
+    cannot be verified gives way to a verified copy that keeps all its values.
     """
 
     def __init__(
@@ -234,17 +251,26 @@ class ParquetArchiveBuilder:
         return rows, self._export_parquet(rows), failed
 
     def _without_superseded(self, rows: list[dict]) -> list[dict]:
-        """Drop each copy that does not verify where another copy of its reading does."""
+        """
+        Drop each copy that does not verify where a verified copy of the same reading
+        keeps every value it holds, so that nothing but the bad signature is lost.
+        """
         keyed = []
         for row in rows:
-            if row.get("public_key"):
+            if _own_key(row):
                 ts = row.get("_ts_unix")
                 keyed.append(row if ts is not None else
                              {**row, "_ts_unix": int(datetime.fromisoformat(row["timestamp"]).timestamp())})
         verified, _ = verify_signatures(keyed, self._trust_store)
         good = {r["signature"] for r in verified}
-        readings = {r["reading_id"] for r in verified}
-        return [r for r in rows if r["signature"] in good or r["reading_id"] not in readings]
+        readings: dict[str, list[dict]] = {}
+        for r in verified:
+            readings.setdefault(r["reading_id"], []).append(r)
+        return [
+            r for r in rows
+            if r["signature"] in good
+            or not any(_keeps_values(new, r) for new in readings.get(r["reading_id"], ()))
+        ]
 
     def _verify_peer_rows(
         self, data: bytes, period: str, country: str, subdivision: str
@@ -265,7 +291,7 @@ class ParquetArchiveBuilder:
                     and reading["ingester_id"] and reading["signature"]
                 )
                 # Without a usable key of its own a row cannot be checked at all
-                Ed25519PublicKey.from_public_bytes(base64.b64decode(reading["public_key"], validate=True))
+                belongs = belongs and _own_key(reading) is not None
             except (ValueError, TypeError):
                 belongs = False
             if belongs:
